@@ -23,6 +23,8 @@ Tailwind CSS is able to remove unused CSS classes through [Content Configuration
 
 This plugin uses the Rspack module graph to override the `content` configuration with imported modules, generating Tailwind CSS output _**based on usage**_.
 
+When multiple entries share a CSS file, the plugin processes it once using the modules imported by those entries. CSS files used by a single entry still use only that entry's modules.
+
 ## Usage
 
 Install:
@@ -171,7 +173,7 @@ export default {
 
 Use `DEBUG='rsbuild'` to enable debugging mode for the plugin. When debugging is enabled, the plugin will:
 
-1. Save the generated Tailwind CSS configuration files in the `.rsbuild/<entry-name>` directory inside your project's output path.
+1. Save generated Tailwind CSS configurations under `.rsbuild/<entry-name>` in your output directory. Shared configurations appear under `.rsbuild/shared/<css-file>`.
 2. Generate readable configuration files that include all modules being processed by Tailwind CSS.
 
 This is helpful for:

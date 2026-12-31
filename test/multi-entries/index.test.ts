@@ -1,4 +1,5 @@
-import { dirname } from 'node:path';
+import { readdir, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import test, { expect } from '@playwright/test';
@@ -140,4 +141,36 @@ test('should build with tailwind utilities in multiple entries', async ({
   await expect(locator).toHaveCSS('justify-content', 'flex-end'); // justify-end
 
   await server.close();
+});
+
+test('should include only utilities from entries sharing each CSS asset', async () => {
+  const rsbuild = await createRsbuild({
+    cwd: __dirname,
+    rsbuildConfig: {
+      source: {
+        entry: { a: './a.js', b: './b.js', isolated: './isolated.js' },
+      },
+      tools: {
+        rspack: {
+          optimization: { splitChunks: { chunks: 'all', minSize: 0 } },
+        },
+      },
+      plugins: [pluginTailwindCSS()],
+    },
+  });
+
+  await rsbuild.build();
+  const dir = join(__dirname, 'dist/static/css');
+  const files = (await readdir(dir)).filter((file) => file.endsWith('.css'));
+  expect(files).toHaveLength(2);
+  const styles = await Promise.all(
+    files.map((file) => readFile(join(dir, file), 'utf8')),
+  );
+  const shared = styles.find((css) => css.includes('.flex'));
+  expect(shared).toContain('.w-8');
+  expect(shared).not.toContain('.text-center');
+  const isolated = styles.find((css) => css.includes('.text-center'));
+  expect(isolated).toBeDefined();
+  expect(isolated).not.toContain('.flex');
+  expect(isolated).not.toContain('.w-8');
 });
