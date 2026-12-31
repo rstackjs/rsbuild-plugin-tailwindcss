@@ -203,7 +203,7 @@ class TailwindRspackPluginImpl {
   name = 'TailwindRspackPlugin';
 
   postcssProcessorCache = new Map<
-    /** entryName */ string,
+    /** entry names sharing the same CSS */ string,
     [entryModules: ReadonlySet<string>, Processor]
   >();
 
@@ -218,21 +218,39 @@ class TailwindRspackPluginImpl {
 
     compiler.hooks.thisCompilation.tap(this.name, (compilation) => {
       compilation.hooks.processAssets.tapPromise(this.name, async () => {
+        const entrypoints = compilation.entrypoints;
+        const entriesByFile = new Map<string, string[]>();
+        for (const [name, entry] of entrypoints) {
+          for (const file of entry.getFiles()) {
+            if (!file.endsWith('.css')) continue;
+            const entryNames = entriesByFile.get(file) ?? [];
+            entryNames.push(name);
+            entriesByFile.set(file, entryNames);
+          }
+        }
+
+        // Transform each asset once. Assets with the same consumers can reuse
+        // the same Tailwind content configuration and PostCSS processor.
+        const cssByEntrypoints = new Map<
+          string,
+          { entryNames: string[]; cssFiles: Rspack.Asset[] }
+        >();
+        for (const [file, entryNames] of entriesByFile) {
+          const asset = compilation.getAsset(file);
+          if (!asset) continue;
+          const cacheKey = JSON.stringify(entryNames);
+          const group = cssByEntrypoints.get(cacheKey) ?? {
+            entryNames,
+            cssFiles: [],
+          };
+          group.cssFiles.push(asset);
+          cssByEntrypoints.set(cacheKey, group);
+        }
+
         await Promise.all(
-          [...compilation.entrypoints.entries()].map(
-            async ([entryName, entrypoint]) => {
-              const cssFiles = entrypoint
-                .getFiles()
-                .filter((file) => file.endsWith('.css'))
-                .map((file) => compilation.getAsset(file))
-                .filter((file) => !!file);
-
-              if (cssFiles.length === 0) {
-                // Ignore entrypoint without CSS files.
-                return;
-              }
-
-              const cache = this.postcssProcessorCache.get(entryName);
+          [...cssByEntrypoints].map(
+            async ([cacheKey, { entryNames, cssFiles }]) => {
+              const cache = this.postcssProcessorCache.get(cacheKey);
               if (compiler.modifiedFiles?.size && cache) {
                 const [cachedEntryModules, cachedPostcssProcessor] = cache;
                 if (isSubsetOf(compiler.modifiedFiles, cachedEntryModules)) {
@@ -245,10 +263,16 @@ class TailwindRspackPluginImpl {
                 }
               }
 
-              // collect all the modules corresponding to specific entry
               const entryModules = new Set<string>();
 
-              for (const chunk of entrypoint.chunks) {
+              const chunks = new Set<Rspack.Chunk>();
+              for (const name of entryNames) {
+                const entry = entrypoints.get(name)?.getEntrypointChunk();
+                for (const chunk of entry?.getAllReferencedChunks() ?? []) {
+                  chunks.add(chunk);
+                }
+              }
+              for (const chunk of chunks) {
                 const modules =
                   compilation.chunkGraph.getChunkModulesIterable(chunk);
                 for (const module of modules) {
@@ -279,7 +303,9 @@ class TailwindRspackPluginImpl {
                     : 'tailwindcss'
                 ),
                 this.#prepareTailwindConfig(
-                  entryName,
+                  entryNames.length === 1
+                    ? entryNames[0]
+                    : path.join('shared', cssFiles[0].name),
                   Array.from(entryModules).filter(filter),
                 ),
               ]);
@@ -293,7 +319,7 @@ class TailwindRspackPluginImpl {
                 ...(options.postcssOptions?.plugins ?? []),
               ]);
 
-              this.postcssProcessorCache.set(entryName, [
+              this.postcssProcessorCache.set(cacheKey, [
                 entryModules,
                 processor,
               ]);
@@ -313,7 +339,6 @@ class TailwindRspackPluginImpl {
   ) {
     const { RawSource } = this.compiler.webpack.sources;
 
-    // iterate all css asset in entry and inject entry modules into tailwind content
     await Promise.all(
       cssFiles.map(async (asset) => {
         const content = asset.source.source();
@@ -325,9 +350,16 @@ class TailwindRspackPluginImpl {
             | ProcessOptions
             | undefined),
         });
-        // FIXME: avoid `updateAsset` when no change is found.
+        if (transformResult.css === content.toString()) return;
+
         // FIXME: add sourcemap support
-        compilation.updateAsset(asset.name, new RawSource(transformResult.css));
+        // An asset info update resets Rspack's emit version. Editing an entry
+        // can change utilities without changing the shared CSS chunk's hash.
+        compilation.updateAsset(
+          asset.name,
+          new RawSource(transformResult.css),
+          {},
+        );
       }),
     );
   }
